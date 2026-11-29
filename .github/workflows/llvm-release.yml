@@ -1,0 +1,61 @@
+name: Publish LLVM bootstrap
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full buildtools commit SHA on main
+        type: string
+        required: true
+
+permissions: {}
+concurrency:
+  group: llvm-release-${{ inputs.revision }}
+  cancel-in-progress: false
+
+jobs:
+  revision:
+    if: github.repository == 'wisp-sh/wisp-buildtools' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require an exact commit from main
+        env:
+          SOURCE: ${{ inputs.revision }}
+        run: |
+          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse "$SOURCE^{commit}")" = "$SOURCE"
+          git merge-base --is-ancestor "$SOURCE" HEAD
+
+  bootstrap:
+    needs: revision
+    permissions:
+      contents: read
+    uses: ./.github/workflows/llvm-bootstrap.yml
+    with:
+      source-ref: ${{ inputs.revision }}
+
+  publish:
+    needs: bootstrap
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: llvm-bootstrap-state
+      - name: Publish the verified archive under its source revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE: ${{ inputs.revision }}
+        run: |
+          tag="llvm-bootstrap-$SOURCE"
+          gh release create "$tag" llvm-bootstrap.tar.gz --target "$SOURCE" \
+            --title "LLVM bootstrap $SOURCE" --prerelease --latest=false \
+            --notes "Verified Clang and LLVM bootstrap state for buildtools commit $SOURCE on Ubuntu 24.04 x86_64."
