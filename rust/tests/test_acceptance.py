@@ -197,7 +197,7 @@ class ReportValidationTests(unittest.TestCase):
         catalog_path.write_text(json.dumps(catalog))
         args = SimpleNamespace(runner=None, runner_command=json.dumps([sys.executable, "-I", "/candidate/runner.py"]),
                                wasmtime=str(self.runtime), vendor_dir=None, out=self.root / "candidate-results",
-                               cases=None, list=False, timeout=10)
+                               cases=None, list=False, timeout=10, target=None)
         observed = []
 
         def run(command, **kwargs):

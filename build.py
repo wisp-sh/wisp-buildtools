@@ -296,10 +296,12 @@ def action(name: str, *, root: Path, settings: dict) -> dict | None:
         run(["cargo", "vendor", "--locked", "--manifest-path", root / "rust/examples/serde/Cargo.toml",
              "--sync", root / "rust/examples/base64/Cargo.toml", vendor], root=root)
         candidate = root / "rust/dist/compiler"
-        run([python, root / "rust/tests/acceptance.py", "--runner-command",
-             json.dumps([python, "-I", str(candidate / "scripts/runner.py")]), "--wasmtime",
-             os.environ.get("WISP_RUST_WASMTIME", "wasmtime"),
-             "--vendor-dir", vendor, "--out", work / "results"], root=root)
+        acceptance = [python, root / "rust/tests/acceptance.py", "--runner-command",
+                      json.dumps([python, "-I", str(candidate / "scripts/runner.py")]), "--wasmtime",
+                      os.environ.get("WISP_RUST_WASMTIME", "wasmtime"), "--vendor-dir", vendor]
+        run([*acceptance, "--out", work / "results"], root=root)
+        run([*acceptance, "--target", "wasm32-wasip3", "--case", "build-script",
+             "--out", work / "wasip3"], root=root)
         record_rust_acceptance(candidate, work / "results")
     else:
         raise ValueError(f"unknown build action: {name}")

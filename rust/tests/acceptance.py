@@ -126,10 +126,11 @@ def validate_macro_trace(record: dict, executions: list[dict], program: Path, ou
         raise AcceptanceError("procedural macro trace contains no completed invocation")
 
 
-def validate_report(report: dict, case: dict, manifest: Path, out: Path, runtime: Path) -> Path:
+def validate_report(report: dict, case: dict, manifest: Path, out: Path, runtime: Path,
+                    target: str = "wasm32-wasip1") -> Path:
     if report.get("schemaVersion") != 1:
         raise AcceptanceError("compiler runner must emit report schemaVersion 1")
-    if report.get("target") != "wasm32-wasip1":
+    if report.get("target") != target:
         raise AcceptanceError("compiler runner reported the wrong application target")
     if report.get("manifestPath") != str(manifest):
         raise AcceptanceError("compiler runner reported a different source manifest")
@@ -227,6 +228,10 @@ def validate_report(report: dict, case: dict, manifest: Path, out: Path, runtime
     if not artifact_path.is_relative_to(out.resolve()) or not artifact_path.is_file():
         raise AcceptanceError("application artifact must exist inside its output directory")
     check_wasm(artifact_path, artifact.get("sha256"), "application artifact")
+    if target == "wasm32-wasip3":
+        with artifact_path.open("rb") as stream:
+            if stream.read(8) != b"\0asm\x0d\0\x01\0":
+                raise AcceptanceError("WASIp3 application must be a WebAssembly component")
     return artifact_path
 
 
@@ -239,6 +244,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vendor-dir", type=Path, help="prepared offline Cargo vendor directory")
     parser.add_argument("--out", type=Path, help="fresh evidence output directory")
     parser.add_argument("--case", action="append", dest="cases", help="case name; may be repeated")
+    parser.add_argument("--target", choices=("wasm32-wasip1", "wasm32-wasip3"))
     parser.add_argument("--list", action="store_true", help="list cases without compiling anything")
     parser.add_argument("--timeout", type=int, default=1800, help="per-case compilation timeout in seconds")
     return parser.parse_args()
@@ -289,9 +295,10 @@ def main() -> int:
     if out.exists():
         raise AcceptanceError(f"output directory already exists: {out}")
     out.mkdir(parents=True)
+    target = args.target or catalog["target"]
     result = {
         "schemaVersion": 1,
-        "target": catalog["target"],
+        "target": target,
         "status": "running",
         "cases": [],
         "pendingWispFlows": catalog["pendingWispFlows"],
@@ -304,7 +311,7 @@ def main() -> int:
         manifest = (ROOT / case["project"] / "Cargo.toml").resolve()
         report_path = case_out / "build-report.json"
         command = runner + [
-            "build", "--manifest-path", str(manifest), "--target", catalog["target"],
+            "build", "--manifest-path", str(manifest), "--target", target,
             "--out-dir", str(case_out), "--offline", "--report", str(report_path),
             "--wasmtime", str(runtime),
         ]
@@ -320,8 +327,9 @@ def main() -> int:
                 entry["status"] = "unavailable" if compiled.returncode == 2 else "failed"
                 raise AcceptanceError(f"runner exited {compiled.returncode}; see {case_out / 'runner.stderr.log'}")
             report = read_json(report_path)
-            artifact = validate_report(report, case, manifest, case_out, runtime)
-            invoked = subprocess.run([str(runtime), "run", str(artifact)], cwd=case_out, capture_output=True, timeout=60, check=False)
+            artifact = validate_report(report, case, manifest, case_out, runtime, target)
+            flags = ["-Sp3=y"] if target == "wasm32-wasip3" else []
+            invoked = subprocess.run([str(runtime), "run", *flags, str(artifact)], cwd=case_out, capture_output=True, timeout=60, check=False)
             (case_out / "application.stdout.log").write_bytes(invoked.stdout)
             (case_out / "application.stderr.log").write_bytes(invoked.stderr)
             if invoked.returncode != 0:

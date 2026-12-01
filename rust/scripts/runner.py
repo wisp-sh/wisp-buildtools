@@ -19,6 +19,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MACRO_TARGET = 'wasm32-unknown-unknown'
+BUILD_TARGET = 'wasm32-wasip1'
+COMPONENT_TARGET = 'wasm32-wasip3'
+COMPONENT_HEADER = b'\0asm\x0d\0\x01\0'
 
 
 def sha256(path: Path) -> str:
@@ -35,13 +38,13 @@ class BuildError(RuntimeError):
 
 
 def target_matches(expression: str | None, target: str) -> bool:
-    """Evaluate the platform predicates supported by these two Wasm targets."""
+    """Evaluate the platform predicates supported by the Wasm targets."""
     if expression is None:
         return True
     if not expression.startswith('cfg('):
         return expression == target
     values = {'target_arch': 'wasm32', 'target_os': 'unknown' if target == MACRO_TARGET else 'wasi',
-              'target_env': '' if target == MACRO_TARGET else 'p1', 'target_family': 'wasm',
+              'target_env': '' if target == MACRO_TARGET else target.removeprefix('wasm32-wasi'), 'target_family': 'wasm',
               'target_pointer_width': '32', 'target_endian': 'little', 'target_vendor': 'unknown',
               'target_abi': '', 'panic': 'abort',
               'target_has_atomic': {'8', '16', '32', '64', 'ptr'},
@@ -239,6 +242,14 @@ class Builder:
         self.macros_enabled = self.manifest.get('capabilities', {}).get('proceduralMacros') is True
         self.compiler = (self.prefix / self.manifest['compiler']['module']).resolve()
         self.sysroot = (self.prefix / 'sysroot').resolve()
+        if args.target == COMPONENT_TARGET:
+            if args.target not in self.manifest.get('sysroot', {}).get('targets', ()):
+                raise BuildError(f'installed toolchain is missing the {args.target} sysroot; rebuild the compiler bundle')
+            if args.crate_type != 'rlib':
+                configured_tools = args.wasm_tools or os.environ.get('WISP_BOOTSTRAP_WASM_TOOLS') or 'wasm-tools'
+                self.wasm_tools = shutil.which(configured_tools)
+                if not self.wasm_tools:
+                    raise BuildError('component targets require wasm-tools; pass --wasm-tools or set WISP_BOOTSTRAP_WASM_TOOLS')
         compiler_runtime_flags(self.manifest)
         configured = args.wasmtime or os.environ.get('WISP_RUST_WASMTIME')
         if not configured:
@@ -402,7 +413,9 @@ class Builder:
                 raise BuildError(f'vendored source checksum mismatch: {file}')
 
     def target_for(self, context: str) -> str:
-        return MACRO_TARGET if context == 'macro' else self.args.target
+        if context == 'macro':
+            return MACRO_TARGET
+        return BUILD_TARGET if context == 'build' else self.args.target
 
     def unit_id(self, package: dict, context: str) -> object:
         return (package['id'], context) if self.macros_enabled else package['id']
@@ -432,7 +445,7 @@ class Builder:
             kind = declaration['kind']
             if kind not in (None, 'build'):
                 continue
-            platform = self.args.target if kind == 'build' else self.target_for(context)
+            platform = BUILD_TARGET if kind == 'build' else self.target_for(context)
             if not target_matches(declaration['target'], platform):
                 continue
             alias = declaration.get('rename') or declaration['name']
@@ -546,7 +559,8 @@ class Builder:
                   'PROFILE': 'release', 'OPT_LEVEL': '1', 'DEBUG': 'false', 'NUM_JOBS': '1',
                   'RUSTC': str(self.compiler), 'RUST_MIN_STACK': '16777216', 'TMPDIR': str(self.temp),
                   'CARGO_CFG_TARGET_ARCH': 'wasm32', 'CARGO_CFG_TARGET_OS': 'unknown' if context == 'macro' else 'wasi',
-                  'CARGO_CFG_TARGET_ENV': '' if context == 'macro' else 'p1', 'CARGO_CFG_TARGET_FAMILY': 'wasm',
+                  'CARGO_CFG_TARGET_ENV': '' if context == 'macro' else self.target_for(context).removeprefix('wasm32-wasi'),
+                  'CARGO_CFG_TARGET_FAMILY': 'wasm',
                   'CARGO_CFG_TARGET_POINTER_WIDTH': '32', 'CARGO_CFG_TARGET_ENDIAN': 'little'}
         for feature in self.features(package, context):
             result['CARGO_FEATURE_' + feature.upper().replace('-', '_')] = '1'
@@ -693,7 +707,7 @@ class Builder:
 
     def flags(self, package: dict, target: dict, *, context: str = 'runtime',
               build_script: bool = False) -> list[str]:
-        triple = self.args.target if build_script else self.target_for(context)
+        triple = BUILD_TARGET if build_script else self.target_for(context)
         libraries = self.libs / ('build' if build_script else context) if self.macros_enabled else self.libs
         libraries.mkdir(exist_ok=True)
         flags = ['--sysroot', str(self.sysroot), '--target', triple,
@@ -705,6 +719,9 @@ class Builder:
             macro_libraries.mkdir(exist_ok=True)
             if macro_libraries != libraries:
                 flags += ['-Ldependency=' + str(macro_libraries)]
+        if triple == COMPONENT_TARGET:
+            # The Wasm compiler embeds LLD. The runner wraps its final core module.
+            flags += ['-C', 'linker=rust-lld']
         # Cargo caps dependency lints so a dependency's deny(warnings) cannot
         # reject an otherwise valid target build with a different compiler.
         if package['id'] != getattr(self, 'root_id', package['id']):
@@ -729,7 +746,7 @@ class Builder:
             index = self.execute(binary, [], package, 'build-script', context=context)
             self.report['buildScripts'].append({'package': package['name'], 'program': str(binary),
                                                'sha256': sha256(binary), 'execution': index,
-                                               'target': self.args.target})
+                                               'target': BUILD_TARGET})
 
     def compile_library(self, package_id: str, *, context: str = 'runtime') -> Path:
         package = self.packages[package_id]
@@ -809,14 +826,34 @@ class Builder:
                 self.report['libraryName'] = library_target['name']
             self.build_script(root)
             artifact = self.out / 'app.wasm'
+            component = self.args.target == COMPONENT_TARGET
+            linked = self.out / 'app.core.wasm' if component else artifact
             argv = [target['src_path'], '--crate-name', target['name'].replace('-', '_'),
                     '--crate-type', self.args.crate_type,
                     *self.flags(root, target), *dependencies,
-                    *self.script_flags[self.unit_id(root, 'runtime')], '-o', str(artifact)]
+                    *self.script_flags[self.unit_id(root, 'runtime')], '-o', str(linked)]
             self.execute(self.compiler, argv, root, 'compiler')
+            if component:
+                self.componentize(linked, artifact)
         self.report['artifact'] = {'path': str(artifact), 'sha256': sha256(artifact)}
         json_write(self.args.report.resolve(), self.report)
         print(artifact)
+
+    def componentize(self, linked: Path, artifact: Path) -> None:
+        with tempfile.TemporaryDirectory(prefix='.component-', dir=self.out) as temporary:
+            output = Path(temporary) / artifact.name
+            command = [self.wasm_tools, 'component', 'new', str(linked), '-o', str(output)]
+            process = subprocess.run(command, capture_output=True, text=True, timeout=self.args.timeout)
+            if process.returncode:
+                raise BuildError('componentization failed:\n' + process.stderr)
+            with output.open('rb') as stream:
+                if stream.read(8) != COMPONENT_HEADER:
+                    raise BuildError('wasm-tools did not produce a WebAssembly component')
+            output.replace(artifact)
+        self.report['componentization'] = {
+            'toolSha256': sha256(Path(self.wasm_tools)), 'coreSha256': sha256(linked),
+            'componentSha256': sha256(artifact),
+        }
 
 
 def main() -> int:
@@ -830,7 +867,8 @@ def main() -> int:
     commands = parser.add_subparsers(dest='command', required=True)
     build = commands.add_parser('build')
     build.add_argument('--manifest-path', required=True, type=Path)
-    build.add_argument('--target', default='wasm32-wasip1', choices=['wasm32-wasip1'])
+    build.add_argument('--target', default=BUILD_TARGET, choices=(BUILD_TARGET, COMPONENT_TARGET))
+    build.add_argument('--wasm-tools', help='wasm-tools executable for component targets')
     build.add_argument('--out-dir', required=True, type=Path)
     build.add_argument('--report', required=True, type=Path)
     build.add_argument('--resume', action='store_true', help='reuse checked receipts with unchanged sources')

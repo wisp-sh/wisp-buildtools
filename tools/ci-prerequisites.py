@@ -48,7 +48,7 @@ def requirements(tool: str) -> list[str]:
         "llvm-swift": ["binaryen", "wasmtime-python"],
         "javascript": ["go-1.27.2", "wasmtime-python"],
         "python": ["wasm-tools", "wac", "binaryen"],
-        "rust": ["binaryen", "wasi-sdk-34"],
+        "rust": ["binaryen", "wasi-sdk-34", "wasm-tools"],
         "assemblyscript": ["wasmtime-python"],
         "tsrs": ["wasmtime-python"],
     }.get(tool, [])
@@ -255,6 +255,8 @@ def install_for(tool: str) -> dict:
     if tool == "python":
         environment.update({"WISP_BOOTSTRAP_WASM_TOOLS": str(binaries["wasm-tools"]),
                             "WISP_WAC": str(binaries["wac"])})
+    if tool == "rust":
+        environment["WISP_BOOTSTRAP_WASM_TOOLS"] = str(binaries["wasm-tools"])
     if tool in ("wizer", "javascript"):
         environment["WISP_WIZER_WASMTIME"] = str(binaries["wasmtime"])
     if "binaryen" in binaries:
