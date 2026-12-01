@@ -37,7 +37,7 @@ class BuildError(RuntimeError):
     pass
 
 
-def target_matches(expression: str | None, target: str) -> bool:
+def target_matches(expression: str | None, target: str, custom_cfg: tuple[str, ...] = ()) -> bool:
     """Evaluate the platform predicates supported by the Wasm targets."""
     if expression is None:
         return True
@@ -91,11 +91,9 @@ def target_matches(expression: str | None, target: str) -> bool:
             position += 1
             expected = values.get(name)
             return value in expected if isinstance(expected, set) else expected == value
-        # Cargo target dependency predicates may include crate-specific cfgs
-        # such as tokio_unstable. They are unset unless explicitly enabled;
-        # this runner supplies no custom --cfg flags.
+        # Cargo target dependencies may use crate-specific switches.
         if re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', name):
-            return False
+            return name in custom_cfg
         raise BuildError('unsupported dependency target predicate: ' + expression)
 
     result = parse()
@@ -446,7 +444,8 @@ class Builder:
             if kind not in (None, 'build'):
                 continue
             platform = BUILD_TARGET if kind == 'build' else self.target_for(context)
-            if not target_matches(declaration['target'], platform):
+            cfg = getattr(self.args, 'cfg', ()) if context == 'runtime' and kind is None else ()
+            if not target_matches(declaration['target'], platform, cfg):
                 continue
             alias = declaration.get('rename') or declaration['name']
             matches = [edge for edge in self.nodes[package['id']]['deps']
@@ -564,6 +563,9 @@ class Builder:
                   'CARGO_CFG_TARGET_POINTER_WIDTH': '32', 'CARGO_CFG_TARGET_ENDIAN': 'little'}
         for feature in self.features(package, context):
             result['CARGO_FEATURE_' + feature.upper().replace('-', '_')] = '1'
+        if context == 'runtime':
+            for name in getattr(self.args, 'cfg', ()):
+                result['CARGO_CFG_' + name.upper()] = ''
         result.update(self.script_env.get(self.unit_id(package, context), {}))
         return result
 
@@ -728,6 +730,9 @@ class Builder:
             flags += ['--cap-lints', 'allow']
         for feature in sorted(self.features(package, context)):
             flags += ['--cfg', 'feature=' + json.dumps(feature)]
+        if context == 'runtime' and not build_script:
+            for name in getattr(self.args, 'cfg', ()):
+                flags += ['--cfg', name]
         return flags
 
     def build_script(self, package: dict, *, context: str = 'runtime') -> None:
@@ -868,6 +873,8 @@ def main() -> int:
     build = commands.add_parser('build')
     build.add_argument('--manifest-path', required=True, type=Path)
     build.add_argument('--target', default=BUILD_TARGET, choices=(BUILD_TARGET, COMPONENT_TARGET))
+    build.add_argument('--cfg', action='append', default=[], metavar='NAME',
+                       help='enable a named cfg for application sources and dependencies')
     build.add_argument('--wasm-tools', help='wasm-tools executable for component targets')
     build.add_argument('--out-dir', required=True, type=Path)
     build.add_argument('--report', required=True, type=Path)
@@ -881,6 +888,8 @@ def main() -> int:
     build.add_argument('--entry-path', '--wrapper-source', dest='entry_path', type=Path)
     build.add_argument('--timeout', type=int, default=600)
     args = parser.parse_args()
+    if any(not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', name) for name in args.cfg):
+        build.error('--cfg requires a bare Rust configuration name')
     try:
         Builder(args).build()
         return 0

@@ -15,6 +15,12 @@ SPEC.loader.exec_module(runner)
 
 
 class TargetPredicateTests(unittest.TestCase):
+    def test_explicit_cfg_applies_to_the_selected_application_target(self):
+        expression = 'cfg(all(tokio_unstable, target_env="p3"))'
+        self.assertTrue(runner.target_matches(expression, runner.COMPONENT_TARGET, ('tokio_unstable',)))
+        self.assertFalse(runner.target_matches(expression, runner.COMPONENT_TARGET))
+        self.assertFalse(runner.target_matches(expression, runner.BUILD_TARGET, ('tokio_unstable',)))
+
     def test_preview3_selects_preview3_dependencies(self):
         self.assertTrue(runner.target_matches('cfg(target_env="p3")', runner.COMPONENT_TARGET))
         self.assertFalse(runner.target_matches('cfg(target_env="p1")', runner.COMPONENT_TARGET))
@@ -167,6 +173,17 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(flags[flags.index('--target') + 1], runner.BUILD_TARGET)
         self.assertEqual(builder.target_for('build'), runner.BUILD_TARGET)
         self.assertEqual(builder.environment(package)['CARGO_CFG_TARGET_ENV'], 'p3')
+
+    def test_custom_cfg_reaches_application_compiles_only(self):
+        self.args.cfg = ('tokio_unstable',)
+        builder = self.configure()
+        package = builder.packages['app']
+        target = package['targets'][0]
+        self.assertIn('tokio_unstable', builder.flags(package, target))
+        self.assertNotIn('tokio_unstable', builder.flags(package, target, build_script=True))
+        dependency = builder.packages['shared']
+        self.assertNotIn('tokio_unstable', builder.flags(dependency, dependency['targets'][0], context='build'))
+        self.assertEqual(builder.environment(package)['CARGO_CFG_TOKIO_UNSTABLE'], '')
 
     def test_proc_macro_import_is_exposed_only_to_the_macro_crate(self):
         derive = self.builder.packages['derive']
