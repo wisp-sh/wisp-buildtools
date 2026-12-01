@@ -3,6 +3,8 @@
 The active source recipe builds Rust 1.99.1 as a `wasm32-wasip3` compiler
 Component using the existing LLVM 24 SDK. It builds application libraries for
 `wasm32-wasip1` and procedural macro libraries for `wasm32-unknown-unknown`.
+The runner can also produce `wasm32-wasip3` application components using the same
+Preview 3 sysroot bundled for the compiler host.
 The compiler host target and application target are separate settings.
 
 [toolchain.json](toolchain.json) records the selected release.
@@ -48,6 +50,10 @@ python3 -I dist/compiler/scripts/runner.py build \
 Use Wasmtime 50 with WASIp3 support. The runner enables `-Sp3=y` for the
 compiler; applications still use their own target's runtime interface.
 `env.sh` selects the shared Wasmtime 50 host for Rust too.
+To build a Preview 3 application, pass `--target wasm32-wasip3`. The runner
+uses the compiler's embedded linker and wraps the linked output with `wasm-tools`
+from `WISP_BOOTSTRAP_WASM_TOOLS`, `PATH`, or the explicit `--wasm-tools` option.
+Run the resulting component with `wasmtime run -Sp3=y app.wasm`.
 
 Use a fresh output directory for the first invocation. Add `--resume` to continue
 an interrupted build in the same directory. Resume verifies the source snapshot,

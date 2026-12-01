@@ -15,6 +15,10 @@ SPEC.loader.exec_module(runner)
 
 
 class TargetPredicateTests(unittest.TestCase):
+    def test_preview3_selects_preview3_dependencies(self):
+        self.assertTrue(runner.target_matches('cfg(target_env="p3")', runner.COMPONENT_TARGET))
+        self.assertFalse(runner.target_matches('cfg(target_env="p1")', runner.COMPONENT_TARGET))
+
     def test_wasm_platforms_and_nested_predicates(self):
         for expression, wasi, macro in [
             (None, True, True), ('cfg(target_has_atomic="64")', True, True),
@@ -152,6 +156,17 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(builder.environment(derive, context='macro')['TARGET'], runner.MACRO_TARGET)
         self.assertEqual(builder.environment(derive, context='macro')['CARGO_CFG_TARGET_OS'], 'unknown')
         self.assertTrue(any(kind == 'build-script' for _, _, _, kind, _ in self.calls))
+
+    def test_preview3_build_scripts_still_run_on_preview1(self):
+        self.args.target = runner.COMPONENT_TARGET
+        builder = self.configure()
+        package = builder.packages['app']
+        target = package['targets'][0]
+        self.assertIn('linker=rust-lld', builder.flags(package, target))
+        flags = builder.flags(package, target, build_script=True)
+        self.assertEqual(flags[flags.index('--target') + 1], runner.BUILD_TARGET)
+        self.assertEqual(builder.target_for('build'), runner.BUILD_TARGET)
+        self.assertEqual(builder.environment(package)['CARGO_CFG_TARGET_ENV'], 'p3')
 
     def test_proc_macro_import_is_exposed_only_to_the_macro_crate(self):
         derive = self.builder.packages['derive']
