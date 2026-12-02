@@ -22,6 +22,7 @@ MACRO_TARGET = 'wasm32-unknown-unknown'
 BUILD_TARGET = 'wasm32-wasip1'
 COMPONENT_TARGET = 'wasm32-wasip3'
 COMPONENT_HEADER = b'\0asm\x0d\0\x01\0'
+STATIC_ARCHIVE_NAME = re.compile(r'lib([A-Za-z0-9][A-Za-z0-9_-]*)\.a')
 
 
 def sha256(path: Path) -> str:
@@ -155,9 +156,38 @@ def compiler_runtime_flags(manifest: dict) -> list[str]:
             '-Oopt-level=0', '-Oregalloc-algorithm=single-pass', '-Cinlining=n']
 
 
-def parse_directives(stdout: str, *, cdylib: bool = False) -> tuple[list[str], dict[str, str]]:
+def verify_static_archive(path: Path, expected_digest: str) -> None:
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file() or sha256(path) != expected_digest:
+        raise BuildError(f'staged static archive differs from input: {path.name}')
+
+
+def stage_static_libraries(paths: list[Path], out: Path, *, resuming: bool) -> dict[str, dict[str, str]]:
+    libraries = {}
+    for path in paths:
+        match = STATIC_ARCHIVE_NAME.fullmatch(path.name)
+        if not match or not path.is_file():
+            raise BuildError(f'expected a static archive named libNAME.a: {path}')
+        name = match[1]
+        if name in libraries:
+            raise BuildError(f'duplicate static archive for {name}')
+        with path.open('rb') as stream:
+            if stream.read(8) != b'!<arch>\n':
+                raise BuildError(f'expected a regular static archive: {path}')
+        digest = sha256(path)
+        archive = out / 'native-libraries' / path.name
+        if not resuming:
+            archive.parent.mkdir(exist_ok=True)
+            shutil.copyfile(path, archive)
+        verify_static_archive(archive, digest)
+        libraries[name] = {'path': str(archive), 'sha256': digest}
+    return libraries
+
+
+def parse_directives(stdout: str, *, cdylib: bool = False,
+                     static_archive: Path | None = None) -> tuple[list[str], dict[str, str]]:
     flags: list[str] = []
     environment: dict[str, str] = {}
+    static_name = STATIC_ARCHIVE_NAME.fullmatch(static_archive.name)[1] if static_archive else None
     for line in stdout.splitlines():
         if not line.startswith('cargo:'):
             continue
@@ -174,6 +204,11 @@ def parse_directives(stdout: str, *, cdylib: bool = False) -> tuple[list[str], d
                 raise BuildError(f'invalid cdylib link argument: {line}')
             if cdylib:
                 flags += ['-C', 'link-arg=' + value]
+        elif key == 'link-target' and static_name and value == static_name:
+            continue
+        elif key == 'rustc-link-lib' and static_name and value in (
+                static_name, f'dylib={static_name}', f'static={static_name}'):
+            flags += ['-L', f'native={static_archive.parent}', '-l', f'static={static_name}']
         elif key == 'rustc-env':
             name, equal, content = value.partition('=')
             if not equal or not name or '\x00' in value:
@@ -260,7 +295,8 @@ class Builder:
             raise BuildError('Wasmtime must be supplied by Wisp outside the Rust compiler package')
         self.source_manifest = args.manifest_path.resolve()
         self.out = args.out_dir.resolve()
-        if not (getattr(args, 'resume', False) or getattr(args, 'recover_receipts', False)) and self.out.exists() and any(p.name not in ('runner.stdout.log', 'runner.stderr.log') for p in self.out.iterdir()):
+        resuming = getattr(args, 'resume', False) or getattr(args, 'recover_receipts', False)
+        if not resuming and self.out.exists() and any(p.name not in ('runner.stdout.log', 'runner.stderr.log') for p in self.out.iterdir()):
             raise BuildError(f'output directory must be fresh: {self.out}')
         self.out.mkdir(parents=True, exist_ok=True)
         self.libs = self.out / 'lib'
@@ -271,6 +307,9 @@ class Builder:
                        'target': args.target,
                        'compiler': {'path': str(self.compiler), 'sha256': sha256(self.compiler), 'host': 'wasm'},
                        'dependencies': [], 'buildScripts': [], 'proceduralMacros': [], 'executions': []}
+        self.static_libraries = stage_static_libraries(getattr(args, 'static_library', []), self.out, resuming=resuming)
+        if self.static_libraries:
+            self.report['staticLibraries'] = self.static_libraries
         self.compiled: dict[object, Path] = {}
         self.script_flags: dict[object, list[str]] = {}
         self.script_env: dict[object, dict[str, str]] = {}
@@ -279,10 +318,11 @@ class Builder:
         self.macro_artifacts: dict[Path, dict] = {}
         self.compiling: set[object] = set()
         self.replay_cursor = None
-        if getattr(args, 'resume', False) or getattr(args, 'recover_receipts', False):
+        if resuming:
             previous = json.loads(args.report.read_text())
             if (previous['manifestPath'] != str(self.source_manifest) or previous['target'] != args.target
-                    or previous['compiler'] != self.report['compiler']):
+                    or previous['compiler'] != self.report['compiler']
+                    or previous.get('staticLibraries', {}) != self.static_libraries):
                 raise BuildError('resume build identity differs from existing receipt')
             self.report = previous
             self.report.pop('artifact', None)
@@ -658,7 +698,7 @@ class Builder:
                         self.macro_trace(trace, index)
                     if kind == 'build-script':
                         stdout = (self.out / 'logs' / f'{index:03}-{kind}.stdout').read_text()
-                        self.script_flags[self.unit_id(package, context)], self.script_env[self.unit_id(package, context)] = parse_directives(stdout, cdylib=package['id'] == self.root_id and self.args.crate_type == 'cdylib')
+                        self.read_build_directives(package, context, stdout)
                     self.replay_cursor += 1
                     return index
                 del previous[index:]
@@ -685,8 +725,18 @@ class Builder:
         if self.macros_enabled and kind == 'compiler':
             self.macro_trace(trace, index)
         if kind == 'build-script':
-            self.script_flags[self.unit_id(package, context)], self.script_env[self.unit_id(package, context)] = parse_directives(process.stdout, cdylib=package['id'] == self.root_id and self.args.crate_type == 'cdylib')
+            self.read_build_directives(package, context, process.stdout)
         return index
+
+    def read_build_directives(self, package: dict, context: str, stdout: str) -> None:
+        unit = self.unit_id(package, context)
+        library = self.static_libraries.get(package.get('links')) if context == 'runtime' else None
+        archive = Path(library['path']) if library else None
+        if archive is not None:
+            verify_static_archive(archive, library['sha256'])
+        self.script_flags[unit], self.script_env[unit] = parse_directives(
+            stdout, cdylib=package['id'] == self.root_id and self.args.crate_type == 'cdylib',
+            static_archive=archive)
 
     def dependency_flags(self, package: dict, *, build: bool = False,
                          context: str = 'runtime') -> list[str]:
@@ -875,6 +925,8 @@ def main() -> int:
     build.add_argument('--target', default=BUILD_TARGET, choices=(BUILD_TARGET, COMPONENT_TARGET))
     build.add_argument('--cfg', action='append', default=[], metavar='NAME',
                        help='enable a named cfg for application sources and dependencies')
+    build.add_argument('--static-library', action='append', type=Path, default=[], metavar='libNAME.a',
+                       help='provide a Wasm static archive for a runtime package declaring links=NAME')
     build.add_argument('--wasm-tools', help='wasm-tools executable for component targets')
     build.add_argument('--out-dir', required=True, type=Path)
     build.add_argument('--report', required=True, type=Path)

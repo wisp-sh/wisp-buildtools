@@ -55,6 +55,11 @@ uses the compiler's embedded linker and wraps the linked output with `wasm-tools
 from `WISP_BOOTSTRAP_WASM_TOOLS`, `PATH`, or the explicit `--wasm-tools` option.
 Run the resulting component with `wasmtime run -Sp3=y app.wasm`.
 
+Pass `--static-library /path/to/libNAME.a` to supply a Wasm archive for a
+runtime dependency that declares `links = "NAME"` in its manifest. The runner
+stages the exact archive, records its SHA-256, and translates that dependency's
+matching link directive to a static link. Resume requires the same archive.
+
 Use a fresh output directory for the first invocation. Add `--resume` to continue
 an interrupted build in the same directory. Resume verifies the source snapshot,
 compiler identity, command arguments, completed output hashes, execution logs,

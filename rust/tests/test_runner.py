@@ -79,6 +79,16 @@ class DirectiveTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(runner.BuildError, "unsupported build script directive"):
                 runner.parse_directives(f"cargo:{key}=value\n")
 
+    def test_supplied_archive_constrains_matching_link_directives(self):
+        archive = Path("output/native-libraries/libsqlite3.a")
+        flags = ["-L", "native=output/native-libraries", "-l", "static=sqlite3"]
+        self.assertEqual(runner.parse_directives(
+            "cargo:link-target=sqlite3\ncargo:rustc-link-lib=dylib=sqlite3\n",
+            static_archive=archive), (flags, {}))
+        for directive in ("link-target=other", "rustc-link-lib=static=other", "rustc-link-search=/tmp"):
+            with self.subTest(directive=directive), self.assertRaisesRegex(runner.BuildError, "unsupported"):
+                runner.parse_directives(f"cargo:{directive}\n", static_archive=archive)
+
     def test_rejects_malformed_directives(self):
         for line in ("cargo:rustc-cfg", "cargo::rustc-env", "cargo:"):
             with self.subTest(line=line), self.assertRaisesRegex(runner.BuildError, "invalid build script directive"):
@@ -105,6 +115,28 @@ class MountTests(unittest.TestCase):
     def test_mount_normalization_does_not_add_capabilities(self):
         root = Path("/work/project")
         self.assertEqual(runner.minimal_mounts([root, root / "src/../parts", root]), [root])
+
+
+class StaticArchiveTests(unittest.TestCase):
+    def test_stage_and_resume_with_unchanged_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "libfixture.a"
+            archive.write_bytes(b"!<arch>\n")
+            result = runner.stage_static_libraries([archive], root, resuming=False)
+            staged = Path(result["fixture"]["path"])
+            self.assertEqual(staged.read_bytes(), archive.read_bytes())
+            self.assertEqual(runner.stage_static_libraries([archive], root, resuming=True), result)
+            staged.write_bytes(b"changed")
+            with self.assertRaisesRegex(runner.BuildError, "differs from input"):
+                runner.stage_static_libraries([archive], root, resuming=True)
+
+    def test_rejects_thin_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "libfixture.a"
+            archive.write_bytes(b"!<thin>\n")
+            with self.assertRaisesRegex(runner.BuildError, "regular static archive"):
+                runner.stage_static_libraries([archive], archive.parent, resuming=False)
 
 
 class VendorChecksumTests(unittest.TestCase):
